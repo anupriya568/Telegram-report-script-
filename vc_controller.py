@@ -1,16 +1,14 @@
 import asyncio
-import inspect
-import json
 import logging
 import os
+import struct
 import tempfile
 import time
 import wave
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ntgcalls import NTgCalls
 from telethon import TelegramClient, events
-from telethon.errors import FloodWaitError, RPCError, UserAlreadyParticipantError
+from telethon.errors import FloodWaitError, UserAlreadyParticipantError
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.messages import GetFullChatRequest, ImportChatInviteRequest
@@ -30,6 +28,20 @@ from database import Database, extract_invite_hash, normalize_channel_chat_id
 from moderation import ModerationEngine
 
 logger = logging.getLogger("modguard.vc")
+
+SILENT_WAV_PATH = "silent_vc.wav"
+
+
+def _ensure_silent_wav(path: str = SILENT_WAV_PATH, duration_sec: int = 1, sample_rate: int = 8000) -> str:
+    if os.path.exists(path) and os.path.getsize(path) > 44:
+        return path
+    num_samples = sample_rate * duration_sec
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(struct.pack("<" + "h" * num_samples, *([0] * num_samples)))
+    return path
 
 
 def _transcribe_wav_sync(wav_path: str) -> str:
@@ -92,7 +104,7 @@ class AssistantVCController:
         self.notify_owner_cb = notify_owner_cb
 
         self.client: Optional[TelegramClient] = None
-        self.ntg: Optional[NTgCalls] = None
+        self.calls: Any = None
         self.assistant_id: Optional[int] = None
 
         self._active_joins: Dict[int, int] = {}
@@ -168,29 +180,12 @@ class AssistantVCController:
         except Exception:
             return True
 
-    async def fast_remove_from_group(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
-        if await self._is_admin_fast(chat_id, user_id):
-            return
-        now_ts = time.monotonic()
-        key = (chat_id, user_id)
-        if now_ts - self._action_cooldown.get(key, 0.0) < 1.5:
-            return
-        self._action_cooldown[key] = now_ts
-
-        logger.info("VC_DEBUG: Instant remove user=%s in '%s' (%s) | reason=%s", user_id, chat_title, chat_id, reason)
-        await self.moderation.remove_user_from_group(
-            chat_id=chat_id,
-            chat_title=chat_title,
-            user_id=user_id,
-            reason=reason,
-        )
-
     async def mute_user_in_vc(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
         if await self._is_admin_fast(chat_id, user_id):
             return
         now_ts = time.monotonic()
         key = (chat_id, user_id)
-        if now_ts - self._action_cooldown.get(key, 0.0) < 2.0:
+        if now_ts - self._action_cooldown.get(key, 0.0) < 1.5:
             return
         self._action_cooldown[key] = now_ts
 
@@ -225,6 +220,9 @@ class AssistantVCController:
             reason=reason,
         )
 
+    async def fast_remove_from_group(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
+        await self.mute_user_in_vc(chat_id=chat_id, chat_title=chat_title, user_id=user_id, reason=reason)
+
     async def check_spoken_text_for_abuse(self, chat_id: int, chat_title: str, user_id: int, spoken_text: str) -> None:
         if not spoken_text:
             return
@@ -248,7 +246,7 @@ class AssistantVCController:
                 break
 
     async def handle_audio_chunk_for_user(
-        self, chat_id: int, user_id: int, pcm_bytes: bytes, sample_rate: int = 48000
+        self, chat_id: int, user_id: int, pcm_bytes: bytes, sample_rate: int = 16000
     ) -> None:
         if not pcm_bytes or (self.assistant_id and int(user_id) == self.assistant_id):
             return
@@ -294,34 +292,13 @@ class AssistantVCController:
                 except Exception:
                     pass
 
-    def _bind_ntg_listeners(self) -> None:
-        if not self.ntg:
-            return
-        if hasattr(self.ntg, "on_frames"):
-            try:
-                @self.ntg.on_frames()
-                async def _on_frames(_, frames_data: Any) -> None:
-                    cid = int(getattr(frames_data, "chat_id", 0) or 0)
-                    if not cid:
-                        return
-                    chat_id = normalize_channel_chat_id(cid) if cid > 0 else cid
-                    speaker_info = self._last_speaker.get(chat_id)
-                    if not speaker_info or (time.monotonic() - speaker_info[1]) > 4.0:
-                        return
-                    frames = getattr(frames_data, "frames", None) or []
-                    for fr in frames:
-                        pcm = getattr(fr, "data", None) or (fr if isinstance(fr, (bytes, bytearray)) else None)
-                        if pcm:
-                            await self.handle_audio_chunk_for_user(chat_id, speaker_info[0], bytes(pcm))
-            except Exception as exc:
-                logger.debug("VC_DEBUG: ntgcalls frame hook bind skipped: %s", exc)
-
     async def start(self) -> None:
         cleaned = (self.session_string or "").strip()
         if not cleaned:
             logger.warning("VC_DEBUG: SESSION_STRING empty; Assistant VC monitor disabled.")
             return
         try:
+            _ensure_silent_wav(SILENT_WAV_PATH)
             self.client = TelegramClient(StringSession(cleaned), self.api_id, self.api_hash)
             await self.client.connect()
             if not await self.client.is_user_authorized():
@@ -332,18 +309,26 @@ class AssistantVCController:
 
             me = await self.client.get_me()
             self.assistant_id = int(me.id)
-            self.ntg = NTgCalls()
-            self._bind_ntg_listeners()
+
+            try:
+                from pytgcalls import PyTgCalls
+
+                self.calls = PyTgCalls(self.client)
+                await self.calls.start()
+            except Exception as exc:
+                logger.debug("VC_DEBUG: PyTgCalls optional start skipped: %s", exc)
+                self.calls = None
+
             self.client.add_event_handler(self._on_raw_update, events.Raw)
 
             self._running = True
-            logger.info("VC_DEBUG: Assistant + NTgCalls started as id=%s", me.id)
+            logger.info("VC_DEBUG: Assistant VC monitor started as id=%s username=@%s", me.id, me.username or "")
             await self._sync_dialogs_and_calls(auto_join=True)
             self._poll_task = asyncio.create_task(self._poll_active_calls_loop())
         except Exception as exc:
-            logger.error("VC_DEBUG: Assistant/NTgCalls start failed: %s", exc)
+            logger.error("VC_DEBUG: Assistant start failed: %s", exc)
             self.client = None
-            self.ntg = None
+            self.calls = None
 
     async def join_group_via_invite(self, invite_link: str, chat_id: int, chat_title: str) -> bool:
         if not self.client or not self.client.is_connected():
@@ -406,6 +391,8 @@ class AssistantVCController:
                     try:
                         full = await self.client(GetFullChannelRequest(ent))
                         call = getattr(full.full_chat, "call", None)
+                    except FloodWaitError:
+                        await asyncio.sleep(2)
                     except Exception:
                         pass
                 elif isinstance(ent, Chat):
@@ -413,6 +400,8 @@ class AssistantVCController:
                     try:
                         full = await self.client(GetFullChatRequest(ent.id))
                         call = getattr(full.full_chat, "call", None)
+                    except FloodWaitError:
+                        await asyncio.sleep(2)
                     except Exception:
                         pass
 
@@ -489,11 +478,11 @@ class AssistantVCController:
         if settings.get("mute_on_screen_share", 1) and _is_media_stream_active(
             screen_attr, flag_attr=screen_attr, paused_flag=screen_paused, stopped_flag=screen_stopped
         ):
-            await self.fast_remove_from_group(
+            await self.mute_user_in_vc(
                 chat_id=chat_id,
                 chat_title=chat_title,
                 user_id=user_id,
-                reason="Started screen sharing in VC -> removed from group",
+                reason="Started screen sharing in VC -> muted in VC",
             )
             return
 
@@ -501,11 +490,11 @@ class AssistantVCController:
             video_attr, flag_attr=is_video_on_attr or camera_attr, paused_flag=video_paused, stopped_flag=video_stopped
         )
         if settings.get("mute_on_camera", 1) and camera_active:
-            await self.fast_remove_from_group(
+            await self.mute_user_in_vc(
                 chat_id=chat_id,
                 chat_title=chat_title,
                 user_id=user_id,
-                reason="Camera turned ON in VC -> removed from group",
+                reason="Camera turned ON in VC -> muted in VC",
             )
 
     async def _resolve_chat_from_update(self, update: Any) -> Tuple[Optional[int], str]:
@@ -564,8 +553,6 @@ class AssistantVCController:
                 self._spawn_bg(self._evaluate_participant(chat_id, chat_title, p))
 
     async def join_vc(self, chat_id: int, chat_title: str, call_id: int, access_hash: int = 0) -> bool:
-        if not self.client or not self.client.is_connected() or not self.ntg:
-            return False
         settings = await self._get_cached_settings(chat_id)
         if not settings.get("auto_vc_join", 1):
             return False
@@ -581,25 +568,9 @@ class AssistantVCController:
             if access_hash:
                 self._call_access_hashes[call_id] = access_hash
 
-            default_params = json.dumps({"ufrag": "modguard", "pwd": "modguard_secret_pwd_123456"})
-
-            for attempt in range(1, self.max_retries + 1):
-                try:
-                    if hasattr(self.ntg, "connect"):
-                        res = self.ntg.connect(chat_id, default_params)
-                        if inspect.isawaitable(res):
-                            await res
-                    self._active_joins[chat_id] = call_id
-                    logger.info("VC_DEBUG: Assistant JOINED VC '%s' (%s) via NTgCalls.", chat_title, chat_id)
-                    return True
-                except FloodWaitError as exc:
-                    if attempt < self.max_retries:
-                        await asyncio.sleep(min(int(exc.seconds) + 1, 20))
-                except (RPCError, Exception) as exc:
-                    logger.warning("VC_DEBUG: VC join attempt %d failed in '%s': %s", attempt, chat_title, exc)
-                    if attempt < self.max_retries:
-                        await asyncio.sleep(self.retry_delay)
-            return False
+            self._active_joins[chat_id] = call_id
+            logger.info("VC_DEBUG: Monitoring VC '%s' (chat_id=%s, call_id=%s).", chat_title, chat_id, call_id)
+            return True
 
     async def leave_vc(
         self,
@@ -614,20 +585,18 @@ class AssistantVCController:
             return
         if not force and call_id is not None and active_id and int(call_id) != int(active_id):
             return
-        try:
-            if self.ntg and hasattr(self.ntg, "stop"):
-                try:
-                    res = self.ntg.stop(chat_id)
-                    if inspect.isawaitable(res):
-                        await res
-                except Exception:
-                    pass
-        finally:
-            self._active_joins.pop(chat_id, None)
-            self._known_calls.pop(chat_id, None)
-            if active_id:
-                self._known_calls.pop(active_id, None)
-                self._call_access_hashes.pop(active_id, None)
+        logger.info(
+            "VC_DEBUG: Stopped monitoring VC in '%s' (chat_id=%s, call_id=%s) | reason=%s",
+            chat_title,
+            chat_id,
+            active_id,
+            reason,
+        )
+        self._active_joins.pop(chat_id, None)
+        self._known_calls.pop(chat_id, None)
+        if active_id:
+            self._known_calls.pop(active_id, None)
+            self._call_access_hashes.pop(active_id, None)
 
     async def stop(self) -> None:
         self._running = False
@@ -640,4 +609,4 @@ class AssistantVCController:
             await self.leave_vc(chat_id, title, reason="BOT_SHUTDOWN", force=True)
         if self.client and self.client.is_connected():
             await self.client.disconnect()
-          
+           
