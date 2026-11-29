@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import os
 import struct
@@ -65,7 +66,12 @@ def _transcribe_wav_sync(wav_path: str) -> str:
         return ""
 
 
-def _is_media_stream_active(media_obj: Any, flag_attr: Any = None, paused_flag: bool = False, stopped_flag: bool = False) -> bool:
+def _is_media_stream_active(
+    media_obj: Any,
+    flag_attr: Any = None,
+    paused_flag: bool = False,
+    stopped_flag: bool = False,
+) -> bool:
     if paused_flag or stopped_flag:
         return False
     if flag_attr is True:
@@ -114,6 +120,7 @@ class AssistantVCController:
         self._settings_cache: Dict[int, Tuple[Dict[str, Any], float]] = {}
         self._last_speaker: Dict[int, Tuple[int, float]] = {}
         self._audio_buffers: Dict[Tuple[int, int], bytearray] = {}
+        self._record_tasks: Dict[int, asyncio.Task] = {}
         self._action_cooldown: Dict[Tuple[int, int], float] = {}
         self._join_locks: Dict[int, asyncio.Lock] = {}
         self._poll_sem = asyncio.Semaphore(5)
@@ -178,6 +185,8 @@ class AssistantVCController:
             return True
 
     async def fast_remove_from_group(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
+        if await self._is_admin_fast(chat_id, user_id):
+            return
         now_ts = time.monotonic()
         key = (chat_id, user_id)
         if now_ts - self._action_cooldown.get(key, 0.0) < 1.5:
@@ -220,7 +229,7 @@ class AssistantVCController:
                     )
                 )
                 logger.info("VC_DEBUG: Muted user=%s in VC '%s' (%s) | reason=%s", user_id, chat_title, chat_id, reason)
-                asyncio.create_task(self.db.add_moderation_log(chat_id, chat_title, user_id, None, "VC_ABUSE_MUTE", reason))
+                asyncio.create_task(self.db.add_moderation_log(chat_id, chat_title, user_id, None, "VC_MUTE", reason))
                 return
             except Exception as exc:
                 logger.warning("VC_DEBUG: VC mute failed for user=%s in '%s': %s", user_id, chat_title, exc)
@@ -271,7 +280,6 @@ class AssistantVCController:
 
         buf = self._audio_buffers.setdefault((chat_id, user_id), bytearray())
         buf.extend(pcm_bytes)
-        # Process ~2.5s of 16kHz 16-bit mono PCM (~80,000 bytes)
         target_bytes = int(sample_rate * 2 * 2.5)
         if len(buf) < target_bytes:
             return
@@ -302,36 +310,81 @@ class AssistantVCController:
                 except Exception:
                     pass
 
-    def _attach_audio_frame_listener(self) -> None:
-        if not self.calls:
-            return
-        for hook_name in ("on_frames", "on_audio_frame"):
-            hook_fn = getattr(self.calls, hook_name, None)
-            if callable(hook_fn):
+    async def _poll_recorded_file_loop(self, chat_id: int, rec_path: str) -> None:
+        last_pos = 44
+        sample_rate = 16000
+        chunk_bytes = int(sample_rate * 2 * 2.5)
+        try:
+            while self._running and chat_id in self._active_joins:
+                await asyncio.sleep(2.5)
+                if not os.path.exists(rec_path):
+                    continue
+                size = os.path.getsize(rec_path)
+                if size <= last_pos + chunk_bytes:
+                    continue
+                with open(rec_path, "rb") as f:
+                    f.seek(last_pos)
+                    raw = f.read(chunk_bytes)
+                last_pos += len(raw)
+
+                speaker_info = self._last_speaker.get(chat_id)
+                if not speaker_info or (time.monotonic() - speaker_info[1]) > 5.0:
+                    continue
+                speaker_id = speaker_info[0]
+                if await self._is_admin_fast(chat_id, speaker_id):
+                    continue
+
+                tmp_path = ""
                 try:
-                    @hook_fn()
-                    async def _on_frames(_: Any, frames: Any = None) -> None:
-                        if not frames:
-                            return
-                        items = frames if isinstance(frames, (list, tuple)) else [frames]
-                        for fr in items:
-                            raw_cid = int(getattr(fr, "chat_id", 0) or 0)
-                            if not raw_cid:
-                                continue
-                            chat_id = normalize_channel_chat_id(raw_cid) if raw_cid > 0 else raw_cid
-                            uid = int(getattr(fr, "user_id", 0) or getattr(fr, "ssrc", 0) or 0)
-                            if not uid:
-                                speaker_info = self._last_speaker.get(chat_id)
-                                if speaker_info and (time.monotonic() - speaker_info[1]) < 4.0:
-                                    uid = speaker_info[0]
-                            pcm = getattr(fr, "pcm", None) or getattr(fr, "data", None) or getattr(fr, "frame", None)
-                            sr_val = int(getattr(fr, "sample_rate", 16000) or 16000)
-                            if uid and isinstance(pcm, (bytes, bytearray)) and pcm:
-                                self._spawn_bg(self.handle_audio_chunk_for_user(chat_id, uid, bytes(pcm), sr_val))
-                    logger.info("VC_DEBUG: Attached incoming audio hook via %s", hook_name)
-                    return
-                except Exception as exc:
-                    logger.debug("VC_DEBUG: Hook %s attach skipped: %s", hook_name, exc)
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                        tmp_path = tf.name
+                    with wave.open(tmp_path, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sample_rate)
+                        wf.writeframes(raw)
+
+                    loop = asyncio.get_running_loop()
+                    transcript = await loop.run_in_executor(None, _transcribe_wav_sync, tmp_path)
+                    if transcript:
+                        title = self._chat_titles.get(chat_id, str(chat_id))
+                        await self.check_spoken_text_for_abuse(chat_id, title, speaker_id, transcript)
+                except Exception:
+                    pass
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except Exception:
+                            pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if os.path.exists(rec_path):
+                try:
+                    os.remove(rec_path)
+                except Exception:
+                    pass
+
+    async def _try_start_vc_recording(self, chat_id: int) -> None:
+        if not self.calls or not hasattr(self.calls, "record"):
+            return
+        if chat_id in self._record_tasks and not self._record_tasks[chat_id].done():
+            return
+        rec_path = os.path.join(tempfile.gettempdir(), f"modguard_vc_{abs(chat_id)}.wav")
+        try:
+            sig = inspect.signature(self.calls.record)
+            params = list(sig.parameters.values())
+            if len(params) >= 2:
+                res = self.calls.record(chat_id, MediaStream(rec_path))
+            else:
+                res = self.calls.record(chat_id)
+            if inspect.isawaitable(res):
+                await res
+            self._record_tasks[chat_id] = asyncio.create_task(self._poll_recorded_file_loop(chat_id, rec_path))
+            logger.info("VC_DEBUG: Started audio recording monitor for VC chat_id=%s", chat_id)
+        except Exception as exc:
+            logger.debug("VC_DEBUG: record() not active/supported in this PyTgCalls build for %s: %s", chat_id, exc)
 
     async def start(self) -> None:
         cleaned = (self.session_string or "").strip()
@@ -353,7 +406,6 @@ class AssistantVCController:
 
             self.calls = PyTgCalls(self.client)
             self._register_call_handlers()
-            self._attach_audio_frame_listener()
             await self.calls.start()
 
             self.client.add_event_handler(self._on_raw_update, events.Raw)
@@ -674,6 +726,7 @@ class AssistantVCController:
                         call_id,
                         attempt,
                     )
+                    self._spawn_bg(self._try_start_vc_recording(chat_id))
                     return True
                 except FloodWaitError as exc:
                     last_err = f"FloodWait {exc.seconds}s"
@@ -717,6 +770,10 @@ class AssistantVCController:
         reason: str = "VC_ENDED",
         force: bool = False,
     ) -> None:
+        rec_task = self._record_tasks.pop(chat_id, None)
+        if rec_task and not rec_task.done():
+            rec_task.cancel()
+
         active_id = self._active_joins.get(chat_id)
         if not active_id and not force:
             return
@@ -748,8 +805,10 @@ class AssistantVCController:
             self._poll_task.cancel()
         for t in list(self._bg_tasks):
             t.cancel()
+        for t in list(self._record_tasks.values()):
+            t.cancel()
         for chat_id in list(self._active_joins.keys()):
             title = self._chat_titles.get(chat_id, str(chat_id))
             await self.leave_vc(chat_id, title, reason="BOT_SHUTDOWN", force=True)
         if self.client and self.client.is_connected():
-            await self.client.disconnect() 
+            await self.client.disconnect()
