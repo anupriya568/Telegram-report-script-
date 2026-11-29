@@ -184,12 +184,29 @@ class AssistantVCController:
         except Exception:
             return True
 
-    async def mute_user_in_vc(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
+    async def fast_remove_from_group(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
         if await self._is_admin_fast(chat_id, user_id):
             return
         now_ts = time.monotonic()
         key = (chat_id, user_id)
         if now_ts - self._action_cooldown.get(key, 0.0) < 1.5:
+            return
+        self._action_cooldown[key] = now_ts
+
+        logger.info("VC_DEBUG: Instant remove user=%s in '%s' (%s) | reason=%s", user_id, chat_title, chat_id, reason)
+        await self.moderation.remove_user_from_group(
+            chat_id=chat_id,
+            chat_title=chat_title,
+            user_id=user_id,
+            reason=reason,
+        )
+
+    async def mute_user_in_vc(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
+        if await self._is_admin_fast(chat_id, user_id):
+            return
+        now_ts = time.monotonic()
+        key = (chat_id, user_id)
+        if now_ts - self._action_cooldown.get(key, 0.0) < 2.0:
             return
         self._action_cooldown[key] = now_ts
 
@@ -203,12 +220,12 @@ class AssistantVCController:
                     user_id=user_id,
                     access_hash=int(getattr(user_entity, "access_hash", 0) or 0),
                 )
+                call_peer = InputGroupCall(id=int(call_id), access_hash=int(access_hash))
                 await self.client(
                     EditGroupCallParticipantRequest(
-                        call=InputGroupCall(id=int(call_id), access_hash=int(access_hash)),
+                        call=call_peer,
                         participant=input_user,
                         muted=True,
-                        video_stopped=True,
                     )
                 )
                 logger.info("VC_DEBUG: Muted user=%s in VC '%s' (%s) | reason=%s", user_id, chat_title, chat_id, reason)
@@ -216,16 +233,6 @@ class AssistantVCController:
                 return
             except Exception as exc:
                 logger.warning("VC_DEBUG: VC mute failed for user=%s in '%s': %s", user_id, chat_title, exc)
-
-        await self.moderation.remove_user_from_group(
-            chat_id=chat_id,
-            chat_title=chat_title,
-            user_id=user_id,
-            reason=reason,
-        )
-
-    async def fast_remove_from_group(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
-        await self.mute_user_in_vc(chat_id=chat_id, chat_title=chat_title, user_id=user_id, reason=reason)
 
     async def check_spoken_text_for_abuse(self, chat_id: int, chat_title: str, user_id: int, spoken_text: str) -> None:
         if not spoken_text:
@@ -434,20 +441,30 @@ class AssistantVCController:
             return False
         invite_hash = extract_invite_hash(invite_link)
         if not invite_hash:
+            logger.warning("VC_DEBUG: Invalid invite link for group '%s' (%s)", chat_title, chat_id)
             return False
         try:
             await self.client(ImportChatInviteRequest(invite_hash))
             self._chat_titles[chat_id] = chat_title
+            logger.info("VC_DEBUG: Assistant JOINED group '%s' (%s) via invite link.", chat_title, chat_id)
             await asyncio.sleep(1.0)
             await self._sync_dialogs_and_calls(auto_join=True)
             return True
         except UserAlreadyParticipantError:
             self._chat_titles[chat_id] = chat_title
+            logger.info("VC_DEBUG: Assistant already a member of group '%s' (%s).", chat_title, chat_id)
             await self._sync_dialogs_and_calls(auto_join=True)
             return True
-        except FloodWaitError:
+        except FloodWaitError as exc:
+            logger.warning("VC_DEBUG: FloodWait %ss during group join for '%s'", exc.seconds, chat_title)
             return False
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "VC_DEBUG: Assistant could not auto-join group '%s' (%s): %s",
+                chat_title,
+                chat_id,
+                exc,
+            )
             return False
 
     async def _poll_active_calls_loop(self) -> None:
@@ -471,6 +488,7 @@ class AssistantVCController:
             except asyncio.CancelledError:
                 break
             except FloodWaitError as exc:
+                logger.warning("VC_DEBUG: Poll loop FloodWait %ss", exc.seconds)
                 await asyncio.sleep(min(int(exc.seconds) + 1, 30))
             except Exception as exc:
                 logger.debug("VC_DEBUG: Poll loop tick error: %s", exc)
@@ -577,11 +595,11 @@ class AssistantVCController:
         if settings.get("mute_on_screen_share", 1) and _is_media_stream_active(
             screen_attr, flag_attr=screen_attr, paused_flag=screen_paused, stopped_flag=screen_stopped
         ):
-            await self.mute_user_in_vc(
+            await self.fast_remove_from_group(
                 chat_id=chat_id,
                 chat_title=chat_title,
                 user_id=user_id,
-                reason="Started screen sharing in VC -> muted in VC",
+                reason="Started screen sharing in VC -> removed from group",
             )
             return
 
@@ -589,11 +607,11 @@ class AssistantVCController:
             video_attr, flag_attr=is_video_on_attr or camera_attr, paused_flag=video_paused, stopped_flag=video_stopped
         )
         if settings.get("mute_on_camera", 1) and camera_active:
-            await self.mute_user_in_vc(
+            await self.fast_remove_from_group(
                 chat_id=chat_id,
                 chat_title=chat_title,
                 user_id=user_id,
-                reason="Camera turned ON in VC -> muted in VC",
+                reason="Camera turned ON in VC -> removed from group",
             )
 
     async def _resolve_chat_from_update(self, update: Any) -> Tuple[Optional[int], str]:
@@ -771,4 +789,3 @@ class AssistantVCController:
             await self.leave_vc(chat_id, title, reason="BOT_SHUTDOWN", force=True)
         if self.client and self.client.is_connected():
             await self.client.disconnect()
-           
