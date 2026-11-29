@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import json
 import logging
 import os
 import tempfile
@@ -580,10 +581,12 @@ class AssistantVCController:
             if access_hash:
                 self._call_access_hashes[call_id] = access_hash
 
+            default_params = json.dumps({"ufrag": "modguard", "pwd": "modguard_secret_pwd_123456"})
+
             for attempt in range(1, self.max_retries + 1):
                 try:
                     if hasattr(self.ntg, "connect"):
-                        res = self.ntg.connect(chat_id, "")
+                        res = self.ntg.connect(chat_id, default_params)
                         if inspect.isawaitable(res):
                             await res
                     self._active_joins[chat_id] = call_id
@@ -637,3 +640,4 @@ class AssistantVCController:
             await self.leave_vc(chat_id, title, reason="BOT_SHUTDOWN", force=True)
         if self.client and self.client.is_connected():
             await self.client.disconnect()
+          
