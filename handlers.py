@@ -91,6 +91,13 @@ def register_handlers(
         except TelegramError:
             return False
 
+    async def require_group_admin_or_notify(update: Update, chat_id: int, user_id: Optional[int]) -> bool:
+        if await is_group_owner_or_admin(chat_id, user_id):
+            return True
+        if update.message:
+            await update.message.reply_text("You are not admin.")
+        return False
+
     async def try_assistant_join_group(chat_id: int, chat_title: str) -> bool:
         if not vc_controller.client or not vc_controller.client.is_connected():
             return False
@@ -326,7 +333,7 @@ def register_handlers(
         user = update.effective_user
         if not chat or chat.type not in ("group", "supergroup") or not update.message:
             return
-        if not await is_group_owner_or_admin(chat.id, user.id if user else None):
+        if not await require_group_admin_or_notify(update, chat.id, user.id if user else None):
             return
         raw_word = " ".join(context.args or []).strip()
         if not raw_word:
@@ -351,7 +358,7 @@ def register_handlers(
         user = update.effective_user
         if not chat or chat.type not in ("group", "supergroup") or not update.message:
             return
-        if not await is_group_owner_or_admin(chat.id, user.id if user else None):
+        if not await require_group_admin_or_notify(update, chat.id, user.id if user else None):
             return
         raw_word = " ".join(context.args or []).strip()
         if not raw_word:
@@ -371,7 +378,7 @@ def register_handlers(
         user = update.effective_user
         if not chat or chat.type not in ("group", "supergroup") or not update.message:
             return
-        if not await is_group_owner_or_admin(chat.id, user.id if user else None):
+        if not await require_group_admin_or_notify(update, chat.id, user.id if user else None):
             return
         words = await db.get_bad_words(chat.id)
         if not words:
@@ -388,7 +395,7 @@ def register_handlers(
         user = update.effective_user
         if not chat or chat.type not in ("group", "supergroup") or not update.message:
             return
-        if not await is_group_owner_or_admin(chat.id, user.id if user else None):
+        if not await require_group_admin_or_notify(update, chat.id, user.id if user else None):
             return
 
         key_map = {
@@ -406,8 +413,8 @@ def register_handlers(
         s = await db.get_group_settings(chat.id)
         await update.message.reply_text(
             f"🛡️ <b>VC Moderation Settings — {html.escape(chat.title or str(chat.id))}</b>\n"
-            f"• Camera Mute (<code>camera</code>): <b>{'ON' if s.get('mute_on_camera', 1) else 'OFF'}</b>\n"
-            f"• Screen Share Mute (<code>screen</code>): <b>{'ON' if s.get('mute_on_screen_share', 1) else 'OFF'}</b>\n"
+            f"• Camera Remove (<code>camera</code>): <b>{'ON' if s.get('mute_on_camera', 1) else 'OFF'}</b>\n"
+            f"• Screen Share Remove (<code>screen</code>): <b>{'ON' if s.get('mute_on_screen_share', 1) else 'OFF'}</b>\n"
             f"• Non-Member VC Mute (<code>nonmember</code>): <b>{'ON' if s.get('mute_non_members', 1) else 'OFF'}</b>\n"
             f"• Abusive Audio Mute (<code>abuse</code>): <b>{'ON' if s.get('mute_on_abuse', 1) else 'OFF'}</b>\n\n"
             f"Toggle: <code>/vcsettings camera|screen|nonmember|abuse on|off</code>",
@@ -459,7 +466,7 @@ def register_handlers(
         user = update.effective_user
         if not chat or chat.type not in ("group", "supergroup") or not update.message:
             return
-        if not await is_group_owner_or_admin(chat.id, user.id if user else None):
+        if not await require_group_admin_or_notify(update, chat.id, user.id if user else None):
             return
 
         existing = active_tag_tasks.get(chat.id)
