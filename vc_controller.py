@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import os
 import tempfile
@@ -6,7 +7,7 @@ import time
 import wave
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from pytgcalls import GroupCallFactory
+from ntgcalls import NTgCalls
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, RPCError, UserAlreadyParticipantError
 from telethon.sessions import StringSession
@@ -90,8 +91,7 @@ class AssistantVCController:
         self.notify_owner_cb = notify_owner_cb
 
         self.client: Optional[TelegramClient] = None
-        self.factory: Optional[GroupCallFactory] = None
-        self.calls: Dict[int, Any] = {}
+        self.ntg: Optional[NTgCalls] = None
         self.assistant_id: Optional[int] = None
 
         self._active_joins: Dict[int, int] = {}
@@ -293,6 +293,28 @@ class AssistantVCController:
                 except Exception:
                     pass
 
+    def _bind_ntg_listeners(self) -> None:
+        if not self.ntg:
+            return
+        if hasattr(self.ntg, "on_frames"):
+            try:
+                @self.ntg.on_frames()
+                async def _on_frames(_, frames_data: Any) -> None:
+                    cid = int(getattr(frames_data, "chat_id", 0) or 0)
+                    if not cid:
+                        return
+                    chat_id = normalize_channel_chat_id(cid) if cid > 0 else cid
+                    speaker_info = self._last_speaker.get(chat_id)
+                    if not speaker_info or (time.monotonic() - speaker_info[1]) > 4.0:
+                        return
+                    frames = getattr(frames_data, "frames", None) or []
+                    for fr in frames:
+                        pcm = getattr(fr, "data", None) or (fr if isinstance(fr, (bytes, bytearray)) else None)
+                        if pcm:
+                            await self.handle_audio_chunk_for_user(chat_id, speaker_info[0], bytes(pcm))
+            except Exception as exc:
+                logger.debug("VC_DEBUG: ntgcalls frame hook bind skipped: %s", exc)
+
     async def start(self) -> None:
         cleaned = (self.session_string or "").strip()
         if not cleaned:
@@ -309,17 +331,18 @@ class AssistantVCController:
 
             me = await self.client.get_me()
             self.assistant_id = int(me.id)
-            self.factory = GroupCallFactory(self.client, GroupCallFactory.MTPROTO_CLIENT_TYPE.TELETHON)
+            self.ntg = NTgCalls()
+            self._bind_ntg_listeners()
             self.client.add_event_handler(self._on_raw_update, events.Raw)
 
             self._running = True
-            logger.info("VC_DEBUG: Assistant + GroupCallFactory started as id=%s", me.id)
+            logger.info("VC_DEBUG: Assistant + NTgCalls started as id=%s", me.id)
             await self._sync_dialogs_and_calls(auto_join=True)
             self._poll_task = asyncio.create_task(self._poll_active_calls_loop())
         except Exception as exc:
-            logger.error("VC_DEBUG: Assistant/GroupCallFactory start failed: %s", exc)
+            logger.error("VC_DEBUG: Assistant/NTgCalls start failed: %s", exc)
             self.client = None
-            self.factory = None
+            self.ntg = None
 
     async def join_group_via_invite(self, invite_link: str, chat_id: int, chat_title: str) -> bool:
         if not self.client or not self.client.is_connected():
@@ -540,7 +563,7 @@ class AssistantVCController:
                 self._spawn_bg(self._evaluate_participant(chat_id, chat_title, p))
 
     async def join_vc(self, chat_id: int, chat_title: str, call_id: int, access_hash: int = 0) -> bool:
-        if not self.client or not self.client.is_connected() or not self.factory:
+        if not self.client or not self.client.is_connected() or not self.ntg:
             return False
         settings = await self._get_cached_settings(chat_id)
         if not settings.get("auto_vc_join", 1):
@@ -559,22 +582,12 @@ class AssistantVCController:
 
             for attempt in range(1, self.max_retries + 1):
                 try:
-                    call_obj = self.factory.get_group_call()
-                    if hasattr(call_obj, "on_network_status_changed"):
-                        @call_obj.on_network_status_changed
-                        async def _on_net(_, __):
-                            pass
-                    if hasattr(call_obj, "on_audio_data"):
-                        @call_obj.on_audio_data
-                        async def _on_pcm(_, pcm_data: bytes):
-                            speaker_info = self._last_speaker.get(chat_id)
-                            if speaker_info and (time.monotonic() - speaker_info[1]) <= 4.0:
-                                await self.handle_audio_chunk_for_user(chat_id, speaker_info[0], pcm_data)
-
-                    await call_obj.join(chat_id)
-                    self.calls[chat_id] = call_obj
+                    if hasattr(self.ntg, "connect"):
+                        res = self.ntg.connect(chat_id, "")
+                        if inspect.isawaitable(res):
+                            await res
                     self._active_joins[chat_id] = call_id
-                    logger.info("VC_DEBUG: Assistant JOINED VC '%s' (%s) via GroupCallFactory.", chat_title, chat_id)
+                    logger.info("VC_DEBUG: Assistant JOINED VC '%s' (%s) via NTgCalls.", chat_title, chat_id)
                     return True
                 except FloodWaitError as exc:
                     if attempt < self.max_retries:
@@ -599,10 +612,11 @@ class AssistantVCController:
         if not force and call_id is not None and active_id and int(call_id) != int(active_id):
             return
         try:
-            call_obj = self.calls.pop(chat_id, None)
-            if call_obj and hasattr(call_obj, "stop"):
+            if self.ntg and hasattr(self.ntg, "stop"):
                 try:
-                    await call_obj.stop()
+                    res = self.ntg.stop(chat_id)
+                    if inspect.isawaitable(res):
+                        await res
                 except Exception:
                     pass
         finally:
