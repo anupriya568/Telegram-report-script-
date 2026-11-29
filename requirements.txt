@@ -1,5 +1,6 @@
 python-telegram-bot
 telethon
-py-tgcalls
+py-tgcalls==0.9.9
 SpeechRecognition
 pydub
+
