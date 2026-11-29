@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import os
 import struct
@@ -7,8 +8,10 @@ import time
 import wave
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from pytgcalls import PyTgCalls
+from pytgcalls.types import ChatUpdate, MediaStream
 from telethon import TelegramClient, events
-from telethon.errors import FloodWaitError, UserAlreadyParticipantError
+from telethon.errors import FloodWaitError, RPCError, UserAlreadyParticipantError
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.messages import GetFullChatRequest, ImportChatInviteRequest
@@ -104,7 +107,7 @@ class AssistantVCController:
         self.notify_owner_cb = notify_owner_cb
 
         self.client: Optional[TelegramClient] = None
-        self.calls: Any = None
+        self.calls: Optional[PyTgCalls] = None
         self.assistant_id: Optional[int] = None
 
         self._active_joins: Dict[int, int] = {}
@@ -117,6 +120,7 @@ class AssistantVCController:
         self._settings_cache: Dict[int, Tuple[Dict[str, Any], float]] = {}
         self._last_speaker: Dict[int, Tuple[int, float]] = {}
         self._audio_buffers: Dict[Tuple[int, int], bytearray] = {}
+        self._record_tasks: Dict[int, asyncio.Task] = {}
         self._action_cooldown: Dict[Tuple[int, int], float] = {}
         self._join_locks: Dict[int, asyncio.Lock] = {}
         self._poll_sem = asyncio.Semaphore(5)
@@ -292,6 +296,81 @@ class AssistantVCController:
                 except Exception:
                     pass
 
+    async def _poll_recorded_file_loop(self, chat_id: int, rec_path: str) -> None:
+        last_pos = 44
+        sample_rate = 16000
+        chunk_bytes = int(sample_rate * 2 * 2.5)
+        try:
+            while self._running and chat_id in self._active_joins:
+                await asyncio.sleep(2.5)
+                if not os.path.exists(rec_path):
+                    continue
+                size = os.path.getsize(rec_path)
+                if size <= last_pos + chunk_bytes:
+                    continue
+                with open(rec_path, "rb") as f:
+                    f.seek(last_pos)
+                    raw = f.read(chunk_bytes)
+                last_pos += len(raw)
+
+                speaker_info = self._last_speaker.get(chat_id)
+                if not speaker_info or (time.monotonic() - speaker_info[1]) > 5.0:
+                    continue
+                speaker_id = speaker_info[0]
+                if await self._is_admin_fast(chat_id, speaker_id):
+                    continue
+
+                tmp_path = ""
+                try:
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                        tmp_path = tf.name
+                    with wave.open(tmp_path, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sample_rate)
+                        wf.writeframes(raw)
+
+                    loop = asyncio.get_running_loop()
+                    transcript = await loop.run_in_executor(None, _transcribe_wav_sync, tmp_path)
+                    if transcript:
+                        title = self._chat_titles.get(chat_id, str(chat_id))
+                        await self.check_spoken_text_for_abuse(chat_id, title, speaker_id, transcript)
+                except Exception:
+                    pass
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except Exception:
+                            pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if os.path.exists(rec_path):
+                try:
+                    os.remove(rec_path)
+                except Exception:
+                    pass
+
+    async def _try_start_vc_recording(self, chat_id: int) -> None:
+        if not self.calls or not hasattr(self.calls, "record"):
+            return
+        if chat_id in self._record_tasks and not self._record_tasks[chat_id].done():
+            return
+        rec_path = os.path.join(tempfile.gettempdir(), f"modguard_vc_{abs(chat_id)}.wav")
+        try:
+            sig = inspect.signature(self.calls.record)
+            params = list(sig.parameters.values())
+            if len(params) >= 2:
+                res = self.calls.record(chat_id, MediaStream(rec_path))
+            else:
+                res = self.calls.record(chat_id)
+            if inspect.isawaitable(res):
+                await res
+            self._record_tasks[chat_id] = asyncio.create_task(self._poll_recorded_file_loop(chat_id, rec_path))
+        except Exception as exc:
+            logger.debug("VC_DEBUG: record() skipped for %s: %s", chat_id, exc)
+
     async def start(self) -> None:
         cleaned = (self.session_string or "").strip()
         if not cleaned:
@@ -310,25 +389,45 @@ class AssistantVCController:
             me = await self.client.get_me()
             self.assistant_id = int(me.id)
 
-            try:
-                from pytgcalls import PyTgCalls
-
-                self.calls = PyTgCalls(self.client)
-                await self.calls.start()
-            except Exception as exc:
-                logger.debug("VC_DEBUG: PyTgCalls optional start skipped: %s", exc)
-                self.calls = None
+            self.calls = PyTgCalls(self.client)
+            self._register_call_handlers()
+            await self.calls.start()
 
             self.client.add_event_handler(self._on_raw_update, events.Raw)
 
             self._running = True
-            logger.info("VC_DEBUG: Assistant VC monitor started as id=%s username=@%s", me.id, me.username or "")
+            logger.info("VC_DEBUG: Assistant + PyTgCalls started as id=%s username=@%s", me.id, me.username or "")
             await self._sync_dialogs_and_calls(auto_join=True)
             self._poll_task = asyncio.create_task(self._poll_active_calls_loop())
         except Exception as exc:
-            logger.error("VC_DEBUG: Assistant start failed: %s", exc)
+            logger.error("VC_DEBUG: Assistant/PyTgCalls start failed: %s", exc)
             self.client = None
             self.calls = None
+
+    def _register_call_handlers(self) -> None:
+        assert self.calls is not None
+
+        @self.calls.on_update()
+        async def _on_call_update(_: PyTgCalls, update: Any) -> None:
+            if isinstance(update, ChatUpdate):
+                raw_cid = int(getattr(update, "chat_id", 0) or 0)
+                if raw_cid:
+                    chat_id = normalize_channel_chat_id(raw_cid) if raw_cid > 0 else raw_cid
+                    title = self._chat_titles.get(chat_id, str(chat_id))
+                    status_str = str(getattr(update, "status", "")).upper()
+                    if "CLOSED_VOICE_CHAT" in status_str or "DISCARDED" in status_str or "LEFT" in status_str:
+                        self._spawn_bg(self.leave_vc(chat_id, title, reason=f"CHAT_UPDATE_{status_str}", force=True))
+                    elif "CREATED_VOICE_CHAT" in status_str or "ACTIVE" in status_str:
+                        self._spawn_bg(self._sync_dialogs_and_calls(auto_join=True))
+                return
+
+            participants = getattr(update, "participants", None)
+            raw_cid = int(getattr(update, "chat_id", 0) or 0)
+            if participants and raw_cid:
+                chat_id = normalize_channel_chat_id(raw_cid) if raw_cid > 0 else raw_cid
+                title = self._chat_titles.get(chat_id, str(chat_id))
+                for p in participants:
+                    self._spawn_bg(self._evaluate_participant(chat_id, title, p))
 
     async def join_group_via_invite(self, invite_link: str, chat_id: int, chat_title: str) -> bool:
         if not self.client or not self.client.is_connected():
@@ -355,7 +454,7 @@ class AssistantVCController:
         while self._running:
             try:
                 await asyncio.sleep(2)
-                if not self.client or not self.client.is_connected():
+                if not self.client or not self.client.is_connected() or not self.calls:
                     continue
                 active_items = list(self._active_joins.items())
                 if not active_items:
@@ -553,6 +652,10 @@ class AssistantVCController:
                 self._spawn_bg(self._evaluate_participant(chat_id, chat_title, p))
 
     async def join_vc(self, chat_id: int, chat_title: str, call_id: int, access_hash: int = 0) -> bool:
+        if not self.client or not self.client.is_connected() or not self.calls:
+            logger.warning("VC_DEBUG: Assistant/PyTgCalls not ready; cannot join VC in %s", chat_id)
+            return False
+
         settings = await self._get_cached_settings(chat_id)
         if not settings.get("auto_vc_join", 1):
             return False
@@ -567,10 +670,56 @@ class AssistantVCController:
             self._chat_titles[chat_id] = chat_title
             if access_hash:
                 self._call_access_hashes[call_id] = access_hash
+            wav_file = _ensure_silent_wav(SILENT_WAV_PATH)
+            last_err = ""
 
-            self._active_joins[chat_id] = call_id
-            logger.info("VC_DEBUG: Monitoring VC '%s' (chat_id=%s, call_id=%s).", chat_title, chat_id, call_id)
-            return True
+            for attempt in range(1, self.max_retries + 1):
+                try:
+                    await self.calls.play(
+                        chat_id,
+                        MediaStream(wav_file),
+                    )
+                    self._active_joins[chat_id] = call_id
+                    logger.info(
+                        "VC_DEBUG: Assistant JOINED VC '%s' (chat_id=%s, call_id=%s) on attempt %d.",
+                        chat_title,
+                        chat_id,
+                        call_id,
+                        attempt,
+                    )
+                    self._spawn_bg(self._try_start_vc_recording(chat_id))
+                    return True
+                except FloodWaitError as exc:
+                    last_err = f"FloodWait {exc.seconds}s"
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(min(int(exc.seconds) + 1, 20))
+                except (RPCError, Exception) as exc:
+                    last_err = str(exc)
+                    logger.warning(
+                        "VC_DEBUG: VC join attempt %d/%d failed in '%s' (chat_id=%s): %s",
+                        attempt,
+                        self.max_retries,
+                        chat_title,
+                        chat_id,
+                        last_err,
+                    )
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(self.retry_delay)
+
+            await self.db.add_moderation_log(
+                chat_id,
+                chat_title,
+                None,
+                None,
+                "VC_JOIN_FAILED",
+                f"Failed after {self.max_retries} retries: {last_err}",
+            )
+            if self.notify_owner_cb:
+                await self.notify_owner_cb(
+                    "vc_join_failure",
+                    f"❌ <b>Assistant VC Join Failed</b>\nGroup: <b>{chat_title}</b> (<code>{chat_id}</code>)\nError: <code>{last_err}</code>",
+                )
+            return False
 
     async def leave_vc(
         self,
@@ -580,29 +729,42 @@ class AssistantVCController:
         reason: str = "VC_ENDED",
         force: bool = False,
     ) -> None:
+        rec_task = self._record_tasks.pop(chat_id, None)
+        if rec_task and not rec_task.done():
+            rec_task.cancel()
+
         active_id = self._active_joins.get(chat_id)
         if not active_id and not force:
             return
         if not force and call_id is not None and active_id and int(call_id) != int(active_id):
             return
-        logger.info(
-            "VC_DEBUG: Stopped monitoring VC in '%s' (chat_id=%s, call_id=%s) | reason=%s",
-            chat_title,
-            chat_id,
-            active_id,
-            reason,
-        )
-        self._active_joins.pop(chat_id, None)
-        self._known_calls.pop(chat_id, None)
-        if active_id:
-            self._known_calls.pop(active_id, None)
-            self._call_access_hashes.pop(active_id, None)
+        try:
+            if self.calls and reason != "VC_ENDED_BY_ADMIN":
+                try:
+                    await self.calls.leave_call(chat_id)
+                except Exception:
+                    pass
+            logger.info(
+                "VC_DEBUG: Assistant LEFT VC in '%s' (chat_id=%s, call_id=%s) | reason=%s",
+                chat_title,
+                chat_id,
+                active_id,
+                reason,
+            )
+        finally:
+            self._active_joins.pop(chat_id, None)
+            self._known_calls.pop(chat_id, None)
+            if active_id:
+                self._known_calls.pop(active_id, None)
+                self._call_access_hashes.pop(active_id, None)
 
     async def stop(self) -> None:
         self._running = False
         if self._poll_task:
             self._poll_task.cancel()
         for t in list(self._bg_tasks):
+            t.cancel()
+        for t in list(self._record_tasks.values()):
             t.cancel()
         for chat_id in list(self._active_joins.keys()):
             title = self._chat_titles.get(chat_id, str(chat_id))
