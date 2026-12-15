@@ -29,6 +29,18 @@ DEFAULT_HOW_TO_USE_TEXT: str = (
     "4. Bot invite link se assistant ko group mein join karwayega (agar assistant na aa paye toh use manually group mein add karein)."
 )
 
+DEFAULT_PROMOTE_ALERT_TEXT: str = (
+    "⚠️ <b>Add New Admins Permission Required</b>\n"
+    "Assistant ko auto-admin banane ke liye kripya <b>MODGUARD bot</b> ko "
+    "<b>Add New Admins</b> (aur <b>Manage Video Chats</b>) permission dein, "
+    "phir group mein <code>/start</code> chalayein."
+)
+
+DEFAULT_VC_READY_TEXT: str = (
+    "✅ <b>MODGUARD bot got all powered. VC assistant is now activated.</b>\n"
+    "VC assistant ab moderation ke liye ready hai."
+)
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -202,7 +214,14 @@ class Database:
             "INSERT OR IGNORE INTO bot_config (key, value) VALUES ('how_to_use_caption', ?)",
             (DEFAULT_HOW_TO_USE_TEXT,),
         )
-
+        self._conn.execute(
+            "INSERT OR IGNORE INTO bot_config (key, value) VALUES ('promote_alert_caption', ?)",
+            (DEFAULT_PROMOTE_ALERT_TEXT,),
+        )
+        self._conn.execute(
+            "INSERT OR IGNORE INTO bot_config (key, value) VALUES ('vc_ready_caption', ?)",
+            (DEFAULT_VC_READY_TEXT,),
+        )
     async def _run(self, fn, *args, **kwargs) -> Any:
         async with self._lock:
             if self._conn is None:
@@ -262,6 +281,24 @@ class Database:
 
     async def reset_how_to_use_caption(self) -> None:
         await self.set_config_text("how_to_use_caption", DEFAULT_HOW_TO_USE_TEXT)
+
+    async def get_promote_alert_caption(self) -> str:
+        return await self.get_config_text("promote_alert_caption", DEFAULT_PROMOTE_ALERT_TEXT)
+
+    async def set_promote_alert_caption(self, caption_html: str) -> None:
+        await self.set_config_text("promote_alert_caption", caption_html)
+
+    async def reset_promote_alert_caption(self) -> None:
+        await self.set_config_text("promote_alert_caption", DEFAULT_PROMOTE_ALERT_TEXT)
+
+    async def get_vc_ready_caption(self) -> str:
+        return await self.get_config_text("vc_ready_caption", DEFAULT_VC_READY_TEXT)
+
+    async def set_vc_ready_caption(self, caption_html: str) -> None:
+        await self.set_config_text("vc_ready_caption", caption_html)
+
+    async def reset_vc_ready_caption(self) -> None:
+        await self.set_config_text("vc_ready_caption", DEFAULT_VC_READY_TEXT)
 
     async def upsert_user(self, user_id: int, username: Optional[str], first_name: Optional[str]) -> None:
         def _op(conn: sqlite3.Connection):
@@ -359,7 +396,6 @@ class Database:
             return [dict(r) for r in rows]
 
         return await self._run(_op)
-
     async def get_group_settings(self, chat_id: int) -> Dict[str, Any]:
         def _op(conn: sqlite3.Connection):
             conn.execute(
@@ -502,21 +538,25 @@ class Database:
 
         return await self._run(_op)
 
-    async def set_notification_pref(self, key: str, enabled: bool) -> None:
-        def _op(conn: sqlite3.Connection):
-            conn.execute(
-                "UPDATE notification_preferences SET enabled = ? WHERE key = ?",
-                (1 if enabled else 0, key),
-            )
-
-        await self._run(_op)
-
     async def get_notification_prefs(self) -> List[Dict[str, Any]]:
         def _op(conn: sqlite3.Connection):
             rows = conn.execute("SELECT * FROM notification_preferences ORDER BY key ASC").fetchall()
             return [dict(r) for r in rows]
 
         return await self._run(_op)
+
+    async def set_notification_pref(self, key: str, enabled: bool) -> None:
+        def _op(conn: sqlite3.Connection):
+            conn.execute(
+                """
+                INSERT INTO notification_preferences (key, enabled, description)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET enabled = excluded.enabled
+                """,
+                (key, 1 if enabled else 0, key),
+            )
+
+        await self._run(_op)
 
     async def record_broadcast(
         self,
@@ -557,3 +597,5 @@ class Database:
             )
 
         await self._run(_op)
+        
+        
