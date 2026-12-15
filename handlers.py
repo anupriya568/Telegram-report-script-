@@ -201,7 +201,7 @@ def register_handlers(
                 await update.message.reply_text("🛠️ MODGUARD maintenance mode mein hai.")
             return
 
-                chat = update.effective_chat
+            chat = update.effective_chat
         if chat and chat.type in ("group", "supergroup"):
             user = update.effective_user
             if not await require_group_admin_or_notify(update, chat.id, user.id if user else None):
