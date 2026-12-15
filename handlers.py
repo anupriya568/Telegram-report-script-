@@ -81,15 +81,23 @@ def register_handlers(
     async def is_group_owner_or_admin(chat_id: int, user_id: Optional[int]) -> bool:
         if not user_id:
             return False
-        if is_owner(user_id):
-            return True
-        if await moderation.is_user_admin_or_creator(chat_id, int(user_id)):
+        uid = int(user_id)
+        if is_owner(uid):
             return True
         try:
-            member = await app.bot.get_chat_member(chat_id=chat_id, user_id=int(user_id))
-            return getattr(member, "status", None) in ("creator", "administrator")
+            member = await app.bot.get_chat_member(chat_id=chat_id, user_id=uid)
+            status = getattr(member, "status", None)
+            if status in ("creator", "administrator"):
+                return True
         except TelegramError:
-            return False
+            pass
+        if hasattr(moderation, "is_user_admin_or_creator"):
+            try:
+                if await moderation.is_user_admin_or_creator(chat_id, uid):
+                    return True
+            except Exception:
+                pass
+        return False
 
     async def require_group_admin_or_notify(update: Update, chat_id: int, user_id: Optional[int]) -> bool:
         if await is_group_owner_or_admin(chat_id, user_id):
@@ -190,24 +198,34 @@ def register_handlers(
         return "Link unavailable (bot needs Invite permission)"
 
     async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if update.effective_user:
-            await db.upsert_user(
-                update.effective_user.id,
-                update.effective_user.username,
-                update.effective_user.first_name,
-            )
-        if not is_owner(update.effective_user.id if update.effective_user else None) and await db.is_maintenance_mode():
+        user = update.effective_user
+        if user:
+            try:
+                await db.upsert_user(user.id, user.username, user.first_name)
+            except Exception:
+                pass
+
+        is_maint = False
+        try:
+            is_maint = await db.is_maintenance_mode()
+        except Exception:
+            is_maint = False
+
+        if not is_owner(user.id if user else None) and is_maint:
             if update.message:
                 await update.message.reply_text("🛠️ MODGUARD maintenance mode mein hai.")
             return
 
-            chat = update.effective_chat
+        chat = update.effective_chat
         if chat and chat.type in ("group", "supergroup"):
-            user = update.effective_user
             if not await require_group_admin_or_notify(update, chat.id, user.id if user else None):
                 return
             title = chat.title or str(chat.id)
-            await moderation.ensure_bot_is_admin(chat.id, title)
+            if hasattr(moderation, "ensure_bot_is_admin"):
+                try:
+                    await moderation.ensure_bot_is_admin(chat.id, title)
+                except Exception:
+                    pass
             await send_group_activation_notice(chat.id, title)
             return
 
@@ -361,6 +379,7 @@ def register_handlers(
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+
     async def cmd_wipegroup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_user or not is_owner(update.effective_user.id):
             return
@@ -494,8 +513,7 @@ def register_handlers(
             f"• Abusive Audio Mute (<code>abuse</code>): <b>{'ON' if s.get('mute_on_abuse', 1) else 'OFF'}</b>\n\n"
             f"Toggle: <code>/vcsettings camera|screen|nonmember|abuse on|off</code>",
             parse_mode="HTML",
-        )
-
+            )
     async def _run_tagall_background(chat_id: int, reason_text: str) -> None:
         try:
             member_ids: List[int] = []
@@ -552,4 +570,156 @@ def register_handlers(
         reason_text = _extract_caption_input(update.message, context.args) or ""
         await update.message.reply_text("🏷️ Tagging background mein start ho gayi hai (baaki kaam bina ruke chalenge).")
         active_tag_tasks[chat.id] = asyncio.create_task(_run_tagall_background(chat.id, reason_text))
-            
+
+    async def on_start_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if not query or not query.data:
+            return
+        await query.answer()
+
+        if query.data == "mg_features":
+            features_text = await db.get_features_caption()
+            try:
+                await query.edit_message_text(
+                    features_text,
+                    parse_mode="HTML",
+                    reply_markup=build_back_keyboard(),
+                    disable_web_page_preview=True,
+                )
+            except BadRequest:
+                pass
+        elif query.data == "mg_how_to_use":
+            usage_text = await db.get_how_to_use_caption()
+            try:
+                await query.edit_message_text(
+                    usage_text,
+                    parse_mode="HTML",
+                    reply_markup=build_back_keyboard(),
+                    disable_web_page_preview=True,
+                )
+            except BadRequest:
+                pass
+        elif query.data == "mg_back_start":
+            intro_text = await db.get_intro_caption()
+            me = await app.bot.get_me()
+            keyboard = build_start_keyboard(me.username or "")
+            try:
+                await query.edit_message_text(
+                    intro_text,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                    disable_web_page_preview=True,
+                )
+            except BadRequest:
+                await query.edit_message_text(
+                    html.escape(intro_text),
+                    reply_markup=keyboard,
+                    disable_web_page_preview=True,
+                )
+
+    async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_user or not is_owner(update.effective_user.id):
+            return
+        users_cnt = await db.count_users()
+        groups_cnt = await db.count_groups()
+        maint = await db.is_maintenance_mode()
+        await update.message.reply_text(
+            f"🛡️ <b>MODGUARD Admin Panel</b>\n"
+            f"• Users: <b>{users_cnt}</b>\n"
+            f"• Groups: <b>{groups_cnt}</b>\n"
+            f"• Maintenance: <b>{'ON' if maint else 'OFF'}</b>\n"
+            f"• Uptime: <b>{format_uptime(start_mono)}</b>\n\n"
+            f"/backup | /groups | /wipegroup &lt;chat_id&gt; CONFIRM\n"
+            f"/setintro | /resetintro | /setfeatures | /resetfeatures | /setusage | /resetusage\n"
+            f"/setpromote | /resetpromote | /setready | /resetready\n"
+            f"/maintenance on|off | /broadcast | /updatecast | /logs [n] | /alerts",
+            parse_mode="HTML",
+        )
+
+    async def cmd_maintenance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_user or not is_owner(update.effective_user.id):
+            return
+        if not context.args or context.args[0].lower() not in ("on", "off"):
+            await update.message.reply_text("Usage: <code>/maintenance on|off</code>", parse_mode="HTML")
+            return
+        enabled = context.args[0].lower() == "on"
+        await db.set_maintenance_mode(enabled)
+        await update.message.reply_text(f"🔧 Maintenance mode: <b>{'ON' if enabled else 'OFF'}</b>", parse_mode="HTML")
+
+    async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        asyncio.create_task(broadcaster.dispatch(update, context, "admin_broadcast"))
+
+    async def cmd_updatecast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        asyncio.create_task(broadcaster.dispatch(update, context, "update_broadcast"))
+
+    async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_user or not is_owner(update.effective_user.id):
+            return
+        limit = int(context.args[0]) if (context.args and context.args[0].isdigit()) else 10
+        rows = await db.get_recent_logs(max(1, min(30, limit)))
+        if not rows:
+            await update.message.reply_text("No logs.")
+            return
+        lines = [f"• [<code>{r['action_type']}</code>] <b>{r['chat_title']}</b>: {r['reason']}" for r in rows]
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+    async def cmd_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_user or not is_owner(update.effective_user.id):
+            return
+        if len(context.args) >= 2 and context.args[1].lower() in ("on", "off"):
+            await db.set_notification_pref(context.args[0], context.args[1].lower() == "on")
+        prefs = await db.get_notification_prefs()
+        lines = [f"• <code>{p['key']}</code>: <b>{'ON' if p['enabled'] else 'OFF'}</b>" for p in prefs]
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+    async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat
+        if not chat or chat.type not in ("group", "supergroup"):
+            return
+        title = chat.title or str(chat.id)
+        new_status = update.my_chat_member.new_chat_member.status if update.my_chat_member else None
+        old_status = update.my_chat_member.old_chat_member.status if update.my_chat_member else None
+        if new_status in ("left", "kicked"):
+            await db.mark_group_inactive(chat.id)
+            return
+        if hasattr(moderation, "ensure_bot_is_admin"):
+            try:
+                await moderation.ensure_bot_is_admin(chat.id, title)
+            except Exception:
+                pass
+        if old_status in ("left", "kicked") and new_status in ("member", "administrator"):
+            await send_group_activation_notice(chat.id, title)
+
+    async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if notify_owner_cb:
+            await notify_owner_cb("critical_error", f"🚨 <b>Critical Error</b>\n<code>{context.error}</code>")
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("setintro", cmd_setintro))
+    app.add_handler(CommandHandler("resetintro", cmd_resetintro))
+    app.add_handler(CommandHandler("setfeatures", cmd_setfeatures))
+    app.add_handler(CommandHandler("resetfeatures", cmd_resetfeatures))
+    app.add_handler(CommandHandler("setusage", cmd_setusage))
+    app.add_handler(CommandHandler("resetusage", cmd_resetusage))
+    app.add_handler(CommandHandler("setpromote", cmd_setpromote))
+    app.add_handler(CommandHandler("resetpromote", cmd_resetpromote))
+    app.add_handler(CommandHandler("setready", cmd_setready))
+    app.add_handler(CommandHandler("resetready", cmd_resetready))
+    app.add_handler(CommandHandler("groups", cmd_groups))
+    app.add_handler(CommandHandler("wipegroup", cmd_wipegroup))
+    app.add_handler(CommandHandler("addword", cmd_addword))
+    app.add_handler(CommandHandler("delword", cmd_delword))
+    app.add_handler(CommandHandler("words", cmd_words))
+    app.add_handler(CommandHandler("vcsettings", cmd_vcsettings))
+    app.add_handler(CommandHandler("tagall", cmd_tagall))
+    app.add_handler(CallbackQueryHandler(on_start_callback, pattern=r"^mg_(features|how_to_use|back_start)$"))
+    app.add_handler(CommandHandler("admin", cmd_admin))
+    app.add_handler(CommandHandler("maintenance", cmd_maintenance))
+    app.add_handler(CommandHandler("broadcast", cmd_broadcast))
+    app.add_handler(CommandHandler("updatecast", cmd_updatecast))
+    app.add_handler(CommandHandler("logs", cmd_logs))
+    app.add_handler(CommandHandler("alerts", cmd_alerts))
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_error_handler(on_error)
+    
