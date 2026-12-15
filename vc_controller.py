@@ -135,6 +135,13 @@ class AssistantVCController:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
+    def invalidate_admin_cache(self, chat_id: int, user_id: Optional[int] = None) -> None:
+        if user_id is not None:
+            self._admin_cache.pop((int(chat_id), int(user_id)), None)
+            return
+        for key in [k for k in self._admin_cache if k[0] == int(chat_id)]:
+            self._admin_cache.pop(key, None)
+
     async def _get_cached_settings(self, chat_id: int) -> Dict[str, Any]:
         now = time.monotonic()
         cached = self._settings_cache.get(chat_id)
@@ -518,6 +525,40 @@ class AssistantVCController:
             )
             return False
 
+    async def join_vc_immediately_after_promote(self, chat_id: int, chat_title: str) -> bool:
+        if self.assistant_id:
+            self.invalidate_admin_cache(chat_id, self.assistant_id)
+            self._seen_group_users.setdefault(chat_id, set()).add(int(self.assistant_id))
+        self._chat_titles[chat_id] = chat_title
+
+        call_id = self._known_calls.get(chat_id)
+        access_hash = self._call_access_hashes.get(call_id or 0, 0)
+
+        if not call_id and self.client and self.client.is_connected():
+            try:
+                entity = await self.client.get_entity(chat_id)
+                if isinstance(entity, Channel) and (getattr(entity, "megagroup", False) or getattr(entity, "gigagroup", False)):
+                    full = await self.client(GetFullChannelRequest(entity))
+                    call = getattr(full.full_chat, "call", None)
+                elif isinstance(entity, Chat):
+                    full = await self.client(GetFullChatRequest(entity.id))
+                    call = getattr(full.full_chat, "call", None)
+                else:
+                    call = None
+                if call is not None and getattr(call, "id", None):
+                    call_id = int(call.id)
+                    access_hash = int(getattr(call, "access_hash", 0) or 0)
+                    self._known_calls[call_id] = chat_id
+                    self._known_calls[chat_id] = call_id
+                    if access_hash:
+                        self._call_access_hashes[call_id] = access_hash
+            except Exception as exc:
+                logger.debug("VC_DEBUG: Instant call lookup for '%s' (%s): %s", chat_title, chat_id, exc)
+
+        if call_id:
+            return await self.join_vc(chat_id, chat_title, call_id, access_hash)
+        return False
+
     async def _poll_active_calls_loop(self) -> None:
         while self._running:
             try:
@@ -842,4 +883,4 @@ class AssistantVCController:
             await self.leave_vc(chat_id, title, reason="BOT_SHUTDOWN", force=True)
         if self.client and self.client.is_connected():
             await self.client.disconnect()
-            
+    
