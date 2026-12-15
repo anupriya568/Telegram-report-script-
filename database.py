@@ -362,6 +362,13 @@ class Database:
 
     async def get_group_settings(self, chat_id: int) -> Dict[str, Any]:
         def _op(conn: sqlite3.Connection):
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO groups_info (chat_id, title, is_bot_admin, active, updated_at)
+                VALUES (?, ?, 0, 1, ?)
+                """,
+                (chat_id, str(chat_id), utc_now_iso()),
+            )
             conn.execute("INSERT OR IGNORE INTO group_settings (chat_id) VALUES (?)", (chat_id,))
             row = conn.execute("SELECT * FROM group_settings WHERE chat_id = ?", (chat_id,)).fetchone()
             return (
@@ -393,6 +400,13 @@ class Database:
             raise ValueError(f"Invalid setting key: {key}")
 
         def _op(conn: sqlite3.Connection):
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO groups_info (chat_id, title, is_bot_admin, active, updated_at)
+                VALUES (?, ?, 0, 1, ?)
+                """,
+                (chat_id, str(chat_id), utc_now_iso()),
+            )
             conn.execute("INSERT OR IGNORE INTO group_settings (chat_id) VALUES (?)", (chat_id,))
             conn.execute(
                 f"UPDATE group_settings SET {key} = ? WHERE chat_id = ?",
@@ -407,8 +421,10 @@ class Database:
             raise ValueError("Word cannot be empty.")
 
         def _op(conn: sqlite3.Connection):
-            conn.execute("INSERT OR IGNORE INTO groups_info (chat_id, title, is_bot_admin, active, updated_at) VALUES (?, ?, 0, 1, ?)",
-                         (chat_id, str(chat_id), utc_now_iso()))
+            conn.execute(
+                "INSERT OR IGNORE INTO groups_info (chat_id, title, is_bot_admin, active, updated_at) VALUES (?, ?, 0, 1, ?)",
+                (chat_id, str(chat_id), utc_now_iso()),
+            )
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO group_bad_words (chat_id, word, added_by, created_at)
@@ -541,4 +557,3 @@ class Database:
             )
 
         await self._run(_op)
-   
