@@ -33,6 +33,7 @@ from moderation import ModerationEngine
 logger = logging.getLogger("modguard.vc")
 
 SILENT_WAV_PATH = "silent_vc.wav"
+MEMBER_CACHE_TTL_SEC = 600.0
 
 
 def _ensure_silent_wav(path: str = SILENT_WAV_PATH, duration_sec: int = 1, sample_rate: int = 8000) -> str:
@@ -115,7 +116,8 @@ class AssistantVCController:
         self._chat_titles: Dict[int, str] = {}
         self._call_access_hashes: Dict[int, int] = {}
         self._seen_group_users: Dict[int, Set[int]] = {}
-        self._group_members_cache: Dict[int, Set[int]] = {}
+        self._group_members_cache: Dict[int, Tuple[Set[int], float]] = {}
+        self._participants_backoff_until: Dict[int, float] = {}
         self._admin_cache: Dict[Tuple[int, int], Tuple[bool, float]] = {}
         self._settings_cache: Dict[int, Tuple[Dict[str, Any], float]] = {}
         self._last_speaker: Dict[int, Tuple[int, float]] = {}
@@ -152,37 +154,58 @@ class AssistantVCController:
         self._admin_cache[key] = (bool(is_adm), now)
         return bool(is_adm)
 
-    async def collect_group_participants(self, chat_id: int) -> List[int]:
-        collected: Set[int] = set(self._seen_group_users.get(chat_id, set()))
-        collected.update(self._group_members_cache.get(chat_id, set()))
+    async def _refresh_group_members_cached(self, chat_id: int, force: bool = False) -> Set[int]:
+        now = time.monotonic()
+        cached = self._group_members_cache.get(chat_id)
+        seen = self._seen_group_users.get(chat_id, set())
+
+        if cached and not force and (now - cached[1]) < MEMBER_CACHE_TTL_SEC:
+            return cached[0] | seen
+
+        if now < self._participants_backoff_until.get(chat_id, 0.0):
+            return (cached[0] if cached else set()) | seen
+
         if not self.client or not self.client.is_connected():
-            return list(collected)
+            return (cached[0] if cached else set()) | seen
+
         try:
             entity = await self.client.get_entity(chat_id)
+            members: Set[int] = set(seen)
             async for member in self.client.iter_participants(entity, limit=2000):
                 if getattr(member, "id", None):
-                    collected.add(int(member.id))
-            self._group_members_cache[chat_id] = set(collected)
+                    members.add(int(member.id))
+            self._group_members_cache[chat_id] = (members, time.monotonic())
+            return members
+        except FloodWaitError as exc:
+            wait_sec = float(getattr(exc, "seconds", 60) or 60) + 10.0
+            self._participants_backoff_until[chat_id] = time.monotonic() + max(wait_sec, 60.0)
+            logger.debug("Participant fetch FloodWait for %s; backing off %.0fs", chat_id, wait_sec)
+            return (cached[0] if cached else set()) | seen
         except Exception as exc:
+            self._participants_backoff_until[chat_id] = time.monotonic() + 120.0
             logger.debug("Participant list fetch for %s: %s", chat_id, exc)
-        return list(collected)
+            return (cached[0] if cached else set()) | seen
+
+    async def collect_group_participants(self, chat_id: int) -> List[int]:
+        members = await self._refresh_group_members_cached(chat_id, force=False)
+        return list(members)
 
     async def _is_group_member(self, chat_id: int, user_id: int) -> bool:
+        now = time.monotonic()
         cached = self._group_members_cache.get(chat_id)
-        if cached and user_id in cached:
+        if cached and user_id in cached[0]:
             return True
-        if not self.client or not self.client.is_connected():
+        if user_id in self._seen_group_users.get(chat_id, set()):
             return True
-        try:
-            entity = await self.client.get_entity(chat_id)
-            members: Set[int] = set()
-            async for m in self.client.iter_participants(entity, limit=2000):
-                if getattr(m, "id", None):
-                    members.add(int(m.id))
-            self._group_members_cache[chat_id] = members
-            return user_id in members
-        except Exception:
+        if cached and (now - cached[1]) < MEMBER_CACHE_TTL_SEC:
+            return user_id in cached[0]
+        if now < self._participants_backoff_until.get(chat_id, 0.0):
             return True
+
+        members = await self._refresh_group_members_cached(chat_id, force=False)
+        if not members and now < self._participants_backoff_until.get(chat_id, 0.0):
+            return True
+        return user_id in members
 
     async def fast_remove_from_group(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
         if await self._is_admin_fast(chat_id, user_id):
@@ -233,7 +256,6 @@ class AssistantVCController:
                 return
             except Exception as exc:
                 logger.warning("VC_DEBUG: VC mute failed for user=%s in '%s': %s", user_id, chat_title, exc)
-
     async def check_spoken_text_for_abuse(self, chat_id: int, chat_title: str, user_id: int, spoken_text: str) -> None:
         if not spoken_text:
             return
@@ -410,7 +432,6 @@ class AssistantVCController:
             logger.error("VC_DEBUG: Assistant/PyTgCalls start failed: %s", exc)
             self.client = None
             self.calls = None
-
     def _register_call_handlers(self) -> None:
         assert self.calls is not None
 
@@ -470,7 +491,7 @@ class AssistantVCController:
     async def _poll_active_calls_loop(self) -> None:
         while self._running:
             try:
-                await asyncio.sleep(2)
+                await asyncio.sleep(5)
                 if not self.client or not self.client.is_connected() or not self.calls:
                     continue
                 active_items = list(self._active_joins.items())
