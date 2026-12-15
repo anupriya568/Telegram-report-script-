@@ -207,24 +207,14 @@ class AssistantVCController:
             return True
         return user_id in members
 
-    async def fast_remove_from_group(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
-        if await self._is_admin_fast(chat_id, user_id):
-            return
-        now_ts = time.monotonic()
-        key = (chat_id, user_id)
-        if now_ts - self._action_cooldown.get(key, 0.0) < 1.5:
-            return
-        self._action_cooldown[key] = now_ts
-
-        logger.info("VC_DEBUG: Instant remove user=%s in '%s' (%s) | reason=%s", user_id, chat_title, chat_id, reason)
-        await self.moderation.remove_user_from_group(
-            chat_id=chat_id,
-            chat_title=chat_title,
-            user_id=user_id,
-            reason=reason,
-        )
-
-    async def mute_user_in_vc(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
+    async def mute_and_stop_video_in_vc(
+        self,
+        chat_id: int,
+        chat_title: str,
+        user_id: int,
+        reason: str,
+        stop_video: bool = True,
+    ) -> None:
         if await self._is_admin_fast(chat_id, user_id):
             return
         now_ts = time.monotonic()
@@ -244,6 +234,38 @@ class AssistantVCController:
                     access_hash=int(getattr(user_entity, "access_hash", 0) or 0),
                 )
                 call_peer = InputGroupCall(id=int(call_id), access_hash=int(access_hash))
+
+                if stop_video:
+                    try:
+                        await self.client(
+                            EditGroupCallParticipantRequest(
+                                call=call_peer,
+                                participant=input_user,
+                                muted=True,
+                                video_stopped=True,
+                            )
+                        )
+                        logger.info(
+                            "VC_DEBUG: Muted + stopped video for user=%s in '%s' (%s) | reason=%s",
+                            user_id,
+                            chat_title,
+                            chat_id,
+                            reason,
+                        )
+                        asyncio.create_task(
+                            self.db.add_moderation_log(chat_id, chat_title, user_id, None, "VC_MUTE_VIDEO_STOP", reason)
+                        )
+                        return
+                    except TypeError:
+                        pass
+                    except Exception as vid_exc:
+                        logger.debug(
+                            "VC_DEBUG: video_stopped call for user=%s in '%s': %s; falling back to muted=True",
+                            user_id,
+                            chat_title,
+                            vid_exc,
+                        )
+
                 await self.client(
                     EditGroupCallParticipantRequest(
                         call=call_peer,
@@ -253,9 +275,17 @@ class AssistantVCController:
                 )
                 logger.info("VC_DEBUG: Muted user=%s in VC '%s' (%s) | reason=%s", user_id, chat_title, chat_id, reason)
                 asyncio.create_task(self.db.add_moderation_log(chat_id, chat_title, user_id, None, "VC_MUTE", reason))
-                return
             except Exception as exc:
                 logger.warning("VC_DEBUG: VC mute failed for user=%s in '%s': %s", user_id, chat_title, exc)
+
+    async def mute_user_in_vc(self, chat_id: int, chat_title: str, user_id: int, reason: str) -> None:
+        await self.mute_and_stop_video_in_vc(
+            chat_id=chat_id,
+            chat_title=chat_title,
+            user_id=user_id,
+            reason=reason,
+            stop_video=False,
+        )
     async def check_spoken_text_for_abuse(self, chat_id: int, chat_title: str, user_id: int, spoken_text: str) -> None:
         if not spoken_text:
             return
@@ -616,11 +646,12 @@ class AssistantVCController:
         if settings.get("mute_on_screen_share", 1) and _is_media_stream_active(
             screen_attr, flag_attr=screen_attr, paused_flag=screen_paused, stopped_flag=screen_stopped
         ):
-            await self.fast_remove_from_group(
+            await self.mute_and_stop_video_in_vc(
                 chat_id=chat_id,
                 chat_title=chat_title,
                 user_id=user_id,
-                reason="Started screen sharing in VC -> removed from group",
+                reason="Started screen sharing in VC -> muted & video stopped",
+                stop_video=True,
             )
             return
 
@@ -628,11 +659,12 @@ class AssistantVCController:
             video_attr, flag_attr=is_video_on_attr or camera_attr, paused_flag=video_paused, stopped_flag=video_stopped
         )
         if settings.get("mute_on_camera", 1) and camera_active:
-            await self.fast_remove_from_group(
+            await self.mute_and_stop_video_in_vc(
                 chat_id=chat_id,
                 chat_title=chat_title,
                 user_id=user_id,
-                reason="Camera turned ON in VC -> removed from group",
+                reason="Camera turned ON in VC -> muted & video stopped",
+                stop_video=True,
             )
 
     async def _resolve_chat_from_update(self, update: Any) -> Tuple[Optional[int], str]:
@@ -810,3 +842,4 @@ class AssistantVCController:
             await self.leave_vc(chat_id, title, reason="BOT_SHUTDOWN", force=True)
         if self.client and self.client.is_connected():
             await self.client.disconnect()
+            
