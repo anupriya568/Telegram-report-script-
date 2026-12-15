@@ -98,6 +98,45 @@ def register_handlers(
             await update.message.reply_text("You are not admin.")
         return False
 
+    async def try_promote_assistant_if_possible(chat_id: int, chat_title: str) -> str:
+        """
+        Returns:
+          "promoted" -> bot had can_promote_members and promoted assistant
+          "missing_perm" -> bot does not have can_promote_members or is not admin
+          "failed" -> promote call failed or assistant_id unavailable
+        """
+        assistant_id = getattr(vc_controller, "assistant_id", None)
+        if not assistant_id:
+            return "failed"
+
+        try:
+            bot_member = await app.bot.get_chat_member(chat_id=chat_id, user_id=app.bot.id)
+        except TelegramError:
+            return "failed"
+
+        if getattr(bot_member, "status", None) != "administrator":
+            return "missing_perm"
+
+        if not bool(getattr(bot_member, "can_promote_members", False)):
+            return "missing_perm"
+
+        try:
+            await app.bot.promote_chat_member(
+                chat_id=chat_id,
+                user_id=int(assistant_id),
+                can_manage_video_chats=bool(getattr(bot_member, "can_manage_video_chats", True)),
+                can_invite_users=bool(getattr(bot_member, "can_invite_users", False)),
+                can_restrict_members=bool(getattr(bot_member, "can_restrict_members", False)),
+                can_delete_messages=bool(getattr(bot_member, "can_delete_messages", False)),
+                can_pin_messages=bool(getattr(bot_member, "can_pin_messages", False)),
+                can_manage_chat=bool(getattr(bot_member, "can_manage_chat", False)),
+            )
+            if hasattr(vc_controller, "invalidate_admin_cache"):
+                vc_controller.invalidate_admin_cache(chat_id, int(assistant_id))
+            return "promoted"
+        except TelegramError:
+            return "failed"
+
     async def try_assistant_join_group(chat_id: int, chat_title: str) -> bool:
         if not vc_controller.client or not vc_controller.client.is_connected():
             return False
@@ -108,25 +147,44 @@ def register_handlers(
                 member_limit=1,
             )
             if invite and invite.invite_link:
-                return await vc_controller.join_group_via_invite(invite.invite_link, chat_id, chat_title)
+                joined = await vc_controller.join_group_via_invite(invite.invite_link, chat_id, chat_title)
+                if joined and getattr(vc_controller, "assistant_id", None):
+                    vc_controller._seen_group_users.setdefault(chat_id, set()).add(int(vc_controller.assistant_id))
+                return joined
         except TelegramError:
             pass
         return False
 
     async def send_group_activation_notice(chat_id: int, chat_title: str) -> None:
         joined = await try_assistant_join_group(chat_id, chat_title)
-        if joined:
-            msg_text = "ModGuard is now activated in your group."
+        promo_status = await try_promote_assistant_if_possible(chat_id, chat_title) if joined else "failed"
+
+        if joined and promo_status == "promoted":
+            msg_text = (
+                "ModGuard is now activated in your group.\n"
+                "✅ Assistant join ho gaya aur VC moderation ke liye admin bana diya gaya hai."
+            )
+        elif joined and promo_status == "missing_perm":
+            msg_text = (
+                "ModGuard is now activated in your group.\n"
+                "⚠️ <b>Alert:</b> Assistant join ho gaya hai, lekin ModGuard bot ke paas <b>Add New Admins</b> permission nahi hai isliye bot use auto-admin nahi bana saka.\n"
+                "Kripya ModGuard bot ko <b>Add New Admins</b> permission dein ya assistant ko manually <b>Admin + Manage Video Chats</b> banayein."
+            )
+        elif joined:
+            msg_text = (
+                "ModGuard is now activated in your group.\n"
+                "⚠️ Assistant join ho gaya hai, lekin auto-promote poora nahi ho saka. Kripya assistant ko <b>Admin + Manage Video Chats</b> permission dein."
+            )
         else:
             msg_text = (
                 "ModGuard is now activated in your group.\n"
-                "Note: VC moderation ke liye assistant account ko bhi group mein add karein aur bot ko Invite Users admin permission dein."
+                "⚠️ <b>Alert:</b> Assistant auto-join nahi kar paya. Kripya bot ko <b>Invite Users</b> aur <b>Add New Admins</b> permissions dein, ya assistant ko group mein add karke <b>Manage Video Chats</b> admin banayein."
             )
+
         try:
-            await app.bot.send_message(chat_id=chat_id, text=msg_text)
+            await app.bot.send_message(chat_id=chat_id, text=msg_text, parse_mode="HTML")
         except TelegramError:
             pass
-
     async def _get_group_link(chat_id: int) -> str:
         try:
             chat_obj = await app.bot.get_chat(chat_id)
@@ -420,7 +478,6 @@ def register_handlers(
             f"Toggle: <code>/vcsettings camera|screen|nonmember|abuse on|off</code>",
             parse_mode="HTML",
         )
-
     async def _run_tagall_background(chat_id: int, reason_text: str) -> None:
         try:
             member_ids: List[int] = []
