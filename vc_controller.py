@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import logging
 import os
+import re
 import struct
 import tempfile
 import time
@@ -34,6 +35,56 @@ logger = logging.getLogger("modguard.vc")
 
 SILENT_WAV_PATH = "silent_vc.wav"
 MEMBER_CACHE_TTL_SEC = 600.0
+ABUSE_COOLDOWN_SEC = 12.0
+
+_DEV_TO_ROMAN_MAP = str.maketrans(
+    {
+        "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
+        "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au",
+        "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "n",
+        "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "n",
+        "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+        "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+        "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+        "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh",
+        "ष": "sh", "स": "s", "ह": "h",
+        "ा": "a", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo",
+        "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ृ": "ri",
+        "ं": "n", "ः": "h", "्": "", "़": "",
+    }
+)
+
+_WHISPER_MODEL = None
+
+
+def _normalize_for_match(text: str) -> str:
+    t = (text or "").lower().strip()
+    t = t.translate(_DEV_TO_ROMAN_MAP)
+    t = re.sub(r"[^a-z0-9\s]", " ", t)
+    t = re.sub(r"(.)\1{2,}", r"\1\1", t)
+    return " ".join(t.split())
+
+
+def _is_abuse_match(spoken_text: str, bad_words: List[str]) -> Optional[str]:
+    norm_spoken = _normalize_for_match(spoken_text)
+    compact_spoken = norm_spoken.replace(" ", "")
+    raw_lower = " ".join((spoken_text or "").lower().split())
+
+    for raw_w in bad_words:
+        w = (raw_w or "").strip().lower()
+        if not w:
+            continue
+        if w in raw_lower:
+            return raw_w
+        norm_w = _normalize_for_match(w)
+        if not norm_w:
+            continue
+        if norm_w in norm_spoken:
+            return raw_w
+        compact_w = norm_w.replace(" ", "")
+        if len(compact_w) >= 4 and compact_w in compact_spoken:
+            return raw_w
+    return None
 
 
 def _ensure_silent_wav(path: str = SILENT_WAV_PATH, duration_sec: int = 1, sample_rate: int = 8000) -> str:
@@ -49,13 +100,29 @@ def _ensure_silent_wav(path: str = SILENT_WAV_PATH, duration_sec: int = 1, sampl
 
 
 def _transcribe_wav_sync(wav_path: str) -> str:
+    global _WHISPER_MODEL
+    try:
+        from faster_whisper import WhisperModel  # type: ignore
+
+        if _WHISPER_MODEL is None:
+            model_size = os.getenv("WHISPER_MODEL", "small")
+            device = os.getenv("WHISPER_DEVICE", "cpu")
+            compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+            _WHISPER_MODEL = WhisperModel(model_size, device=device, compute_type=compute_type)
+        segments, _ = _WHISPER_MODEL.transcribe(wav_path, beam_size=1, vad_filter=True)
+        text = " ".join((seg.text or "").strip() for seg in segments).strip().lower()
+        if text:
+            return text
+    except Exception:
+        pass
+
     try:
         import speech_recognition as sr  # type: ignore
 
         recognizer = sr.Recognizer()
         with sr.AudioFile(wav_path) as source:
             audio_data = recognizer.record(source)
-        for lang in ("en-US", "hi-IN"):
+        for lang in ("hi-IN", "en-US"):
             try:
                 text = str(recognizer.recognize_google(audio_data, language=lang) or "").strip().lower()
                 if text:
@@ -120,16 +187,17 @@ class AssistantVCController:
         self._participants_backoff_until: Dict[int, float] = {}
         self._admin_cache: Dict[Tuple[int, int], Tuple[bool, float]] = {}
         self._settings_cache: Dict[int, Tuple[Dict[str, Any], float]] = {}
+        self._bad_words_cache: Dict[int, Tuple[List[str], float]] = {}
         self._last_speaker: Dict[int, Tuple[int, float]] = {}
         self._audio_buffers: Dict[Tuple[int, int], bytearray] = {}
         self._record_tasks: Dict[int, asyncio.Task] = {}
         self._action_cooldown: Dict[Tuple[int, int], float] = {}
+        self._abuse_cooldown: Dict[Tuple[int, int], float] = {}
         self._join_locks: Dict[int, asyncio.Lock] = {}
         self._poll_sem = asyncio.Semaphore(5)
         self._poll_task: Optional[asyncio.Task] = None
         self._bg_tasks: Set[asyncio.Task] = set()
         self._running = False
-
     def _spawn_bg(self, coro) -> None:
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
@@ -142,6 +210,10 @@ class AssistantVCController:
         for key in [k for k in self._admin_cache if k[0] == int(chat_id)]:
             self._admin_cache.pop(key, None)
 
+    def invalidate_group_cache(self, chat_id: int) -> None:
+        self._settings_cache.pop(int(chat_id), None)
+        self._bad_words_cache.pop(int(chat_id), None)
+
     async def _get_cached_settings(self, chat_id: int) -> Dict[str, Any]:
         now = time.monotonic()
         cached = self._settings_cache.get(chat_id)
@@ -150,6 +222,15 @@ class AssistantVCController:
         settings = await self.db.get_group_settings(chat_id)
         self._settings_cache[chat_id] = (settings, now)
         return settings
+
+    async def _get_cached_bad_words(self, chat_id: int) -> List[str]:
+        now = time.monotonic()
+        cached = self._bad_words_cache.get(chat_id)
+        if cached and (now - cached[1]) < 10.0:
+            return cached[0]
+        words = await self.db.get_bad_words(chat_id) or []
+        self._bad_words_cache[chat_id] = (list(words), now)
+        return list(words)
 
     async def _is_admin_fast(self, chat_id: int, user_id: int) -> bool:
         now = time.monotonic()
@@ -293,28 +374,40 @@ class AssistantVCController:
             reason=reason,
             stop_video=False,
         )
+
     async def check_spoken_text_for_abuse(self, chat_id: int, chat_title: str, user_id: int, spoken_text: str) -> None:
-        if not spoken_text:
+        if not spoken_text or (self.assistant_id and int(user_id) == self.assistant_id):
             return
         if await self._is_admin_fast(chat_id, user_id):
             return
         settings = await self._get_cached_settings(chat_id)
         if not settings.get("mute_on_abuse", 1):
             return
-        words = await self.db.get_bad_words(chat_id)
+        words = await self._get_cached_bad_words(chat_id)
         if not words:
             return
-        norm_text = " ".join(spoken_text.lower().split())
-        for w in words:
-            if w and w in norm_text:
-                await self.mute_user_in_vc(
-                    chat_id=chat_id,
-                    chat_title=chat_title,
-                    user_id=user_id,
-                    reason=f"Abusive word spoken in VC: '{w}'",
-                )
-                break
 
+        now_ts = time.monotonic()
+        key = (chat_id, user_id)
+        if now_ts - self._abuse_cooldown.get(key, 0.0) < ABUSE_COOLDOWN_SEC:
+            return
+
+        matched = _is_abuse_match(spoken_text, words)
+        if matched:
+            self._abuse_cooldown[key] = now_ts
+            logger.info(
+                "VC_ABUSE_DETECTED: chat=%s user=%s matched='%s' transcript='%s'",
+                chat_id,
+                user_id,
+                matched,
+                spoken_text,
+            )
+            await self.mute_user_in_vc(
+                chat_id=chat_id,
+                chat_title=chat_title,
+                user_id=user_id,
+                reason=f"Abusive word spoken in VC: '{matched}'",
+            )
     async def handle_audio_chunk_for_user(
         self, chat_id: int, user_id: int, pcm_bytes: bytes, sample_rate: int = 16000
     ) -> None:
@@ -326,18 +419,18 @@ class AssistantVCController:
         settings = await self._get_cached_settings(chat_id)
         if not settings.get("mute_on_abuse", 1):
             return
-        words = await self.db.get_bad_words(chat_id)
+        words = await self._get_cached_bad_words(chat_id)
         if not words:
             return
 
         buf = self._audio_buffers.setdefault((chat_id, user_id), bytearray())
         buf.extend(pcm_bytes)
-        target_bytes = int(sample_rate * 2 * 2.5)
+        target_bytes = int(sample_rate * 2 * 3.0)
         if len(buf) < target_bytes:
             return
 
         chunk = bytes(buf[:target_bytes])
-        del buf[:target_bytes]
+        del buf[: int(sample_rate * 2 * 2.0)]
 
         tmp_path = ""
         try:
@@ -365,25 +458,34 @@ class AssistantVCController:
     async def _poll_recorded_file_loop(self, chat_id: int, rec_path: str) -> None:
         last_pos = 44
         sample_rate = 16000
-        chunk_bytes = int(sample_rate * 2 * 2.5)
+        chunk_bytes = int(sample_rate * 2 * 3.0)
+        step_bytes = int(sample_rate * 2 * 2.0)
         try:
             while self._running and chat_id in self._active_joins:
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(2.0)
                 if not os.path.exists(rec_path):
                     continue
                 size = os.path.getsize(rec_path)
-                if size <= last_pos + chunk_bytes:
+                if size < last_pos + chunk_bytes:
                     continue
                 with open(rec_path, "rb") as f:
                     f.seek(last_pos)
                     raw = f.read(chunk_bytes)
-                last_pos += len(raw)
+                last_pos = min(size, last_pos + step_bytes)
 
                 speaker_info = self._last_speaker.get(chat_id)
-                if not speaker_info or (time.monotonic() - speaker_info[1]) > 5.0:
+                if not speaker_info or (time.monotonic() - speaker_info[1]) > 6.0:
                     continue
                 speaker_id = speaker_info[0]
+                if self.assistant_id and speaker_id == self.assistant_id:
+                    continue
                 if await self._is_admin_fast(chat_id, speaker_id):
+                    continue
+
+                settings = await self._get_cached_settings(chat_id)
+                if not settings.get("mute_on_abuse", 1):
+                    continue
+                if not await self._get_cached_bad_words(chat_id):
                     continue
 
                 tmp_path = ""
@@ -401,8 +503,8 @@ class AssistantVCController:
                     if transcript:
                         title = self._chat_titles.get(chat_id, str(chat_id))
                         await self.check_spoken_text_for_abuse(chat_id, title, speaker_id, transcript)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("VC_DEBUG: Poll STT error in %s: %s", chat_id, exc)
                 finally:
                     if tmp_path and os.path.exists(tmp_path):
                         try:
@@ -434,6 +536,7 @@ class AssistantVCController:
             if inspect.isawaitable(res):
                 await res
             self._record_tasks[chat_id] = asyncio.create_task(self._poll_recorded_file_loop(chat_id, rec_path))
+            logger.info("VC_DEBUG: Recording/STT loop started for chat_id=%s", chat_id)
         except Exception as exc:
             logger.debug("VC_DEBUG: record() skipped for %s: %s", chat_id, exc)
 
@@ -469,6 +572,7 @@ class AssistantVCController:
             logger.error("VC_DEBUG: Assistant/PyTgCalls start failed: %s", exc)
             self.client = None
             self.calls = None
+
     def _register_call_handlers(self) -> None:
         assert self.calls is not None
 
@@ -493,7 +597,6 @@ class AssistantVCController:
                 title = self._chat_titles.get(chat_id, str(chat_id))
                 for p in participants:
                     self._spawn_bg(self._evaluate_participant(chat_id, title, p))
-
     async def join_group_via_invite(self, invite_link: str, chat_id: int, chat_title: str) -> bool:
         if not self.client or not self.client.is_connected():
             return False
@@ -883,4 +986,4 @@ class AssistantVCController:
             await self.leave_vc(chat_id, title, reason="BOT_SHUTDOWN", force=True)
         if self.client and self.client.is_connected():
             await self.client.disconnect()
-    
+            
